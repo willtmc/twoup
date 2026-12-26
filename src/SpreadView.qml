@@ -33,15 +33,24 @@ Item {
         }
     }
 
+    readonly property var extractView: viewsLoader.item ? viewsLoader.item.extractView : null
+    readonly property var readerView: viewsLoader.item ? viewsLoader.item.readerView : null
+
     function go(delta) {
+        if (!readerView)
+            return
         readerView.runJavaScript("window.twoupGo && window.twoupGo(" + delta + ");")
     }
 
     function gotoTarget(target) {
+        if (!readerView)
+            return
         readerView.runJavaScript("window.twoupGoto && window.twoupGoto(" + target + ");")
     }
 
     function pushStyle() {
+        if (!readerView)
+            return
         const cfg = {
             bg: String(root.bookPalette.bg),
             fg: String(root.bookPalette.fg),
@@ -56,7 +65,7 @@ Item {
     }
 
     function loadCurrentArticle() {
-        if (backend.mode !== "article" || !backend.spreadHtmlDocument)
+        if (!readerView || backend.mode !== "article" || !backend.spreadHtmlDocument)
             return
         readerView.loadHtml(backend.spreadHtmlDocument, backend.articleBaseUrl)
     }
@@ -65,6 +74,8 @@ Item {
     property bool extracting: false
 
     function startExtraction() {
+        if (!extractView)
+            return
         if (!backend.hasPendingExtraction) {
             extractSettleTimer.stop()
             extractTimeoutTimer.stop()
@@ -83,7 +94,7 @@ Item {
 
     function runExtractionNow() {
         const reqId = activeExtractId
-        if (reqId === 0 || extracting || reqId !== backend.pendingExtractRequestId)
+        if (!extractView || reqId === 0 || extracting || reqId !== backend.pendingExtractRequestId)
             return
         extracting = true
         extractSettleTimer.stop()
@@ -94,7 +105,8 @@ Item {
         extractView.runJavaScript(script, function(raw) {
             if (reqId !== backend.pendingExtractRequestId)
                 return
-            extractView.url = "about:blank"
+            if (extractView)
+                extractView.url = "about:blank"
             if (!raw || typeof raw !== "string") {
                 backend.failWebExtraction(reqId, qsTr("Couldn't read that page."))
                 return
@@ -135,6 +147,10 @@ Item {
         onTriggered: root.runExtractionNow()
     }
 
+    // WebEngineProfilePrototype only constructs its instance() in
+    // componentComplete(), which runs after sibling QML bindings evaluate.
+    // Delay creating the WebEngineViews via viewsLoader until root finishes
+    // completing so both prototype instances are guaranteed non-null.
     WebEngineProfilePrototype {
         id: readerProfileProto
     }
@@ -143,79 +159,93 @@ Item {
         id: loaderProfileProto
     }
 
-    // Hidden loader view for extracting arbitrary web URLs with Readability.
-    WebEngineView {
-        id: extractView
-        width: 1024
-        height: 768
-        visible: false
-        profile: loaderProfileProto.instance()
-        settings.javascriptEnabled: true
-        settings.javascriptCanOpenWindows: false
-        settings.playbackRequiresUserGesture: true
+    property bool profilesReady: false
 
-        onLoadingChanged: function(loadRequest) {
-            if (root.activeExtractId === 0 || root.activeExtractId !== backend.pendingExtractRequestId)
-                return
-            if (loadRequest.status === WebEngineView.LoadSucceededStatus) {
-                extractSettleTimer.restart()
-            } else if (loadRequest.status === WebEngineView.LoadFailedStatus) {
-                if (loadRequest.errorDomain === WebEngineView.InternalErrorDomain)
-                    return
-                root.runExtractionNow()
-            }
-        }
-    }
-
-    // Visible two-page book spread renderer.
-    WebEngineView {
-        id: readerView
+    Loader {
+        id: viewsLoader
         anchors.fill: parent
-        visible: backend.mode === "article"
-        backgroundColor: root.bookPalette.bg
-        profile: readerProfileProto.instance()
-        settings.javascriptEnabled: true
-        settings.javascriptCanOpenWindows: false
-        settings.pluginsEnabled: false
-        settings.playbackRequiresUserGesture: true
+        active: root.profilesReady
+        sourceComponent: Component {
+            Item {
+                property alias extractView: extractViewItem
+                property alias readerView: readerViewItem
 
-        onLoadingChanged: function(loadRequest) {
-            if (loadRequest.status === WebEngineView.LoadSucceededStatus)
-                root.pushStyle()
-        }
+                // Hidden loader view for extracting arbitrary web URLs with Readability.
+                WebEngineView {
+                    id: extractViewItem
+                    width: 1024
+                    height: 768
+                    visible: false
+                    profile: loaderProfileProto.instance()
+                    settings.javascriptEnabled: true
+                    settings.javascriptCanOpenWindows: false
+                    settings.playbackRequiresUserGesture: true
 
-        onNavigationRequested: function(request) {
-            if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
-                request.reject()
-                if (backend.isAllowedExternal(request.url))
-                    Qt.openUrlExternally(request.url)
-                return
-            }
-            if (request.navigationType === WebEngineNavigationRequest.OtherNavigation
-                || request.navigationType === WebEngineNavigationRequest.TypedNavigation) {
-                request.accept()
-                return
-            }
-            request.reject()
-        }
-
-        onTitleChanged: {
-            const t = readerView.title || ""
-            if (!t.startsWith("twoup:"))
-                return
-            const first = t.indexOf(":", 6)
-            if (first < 0)
-                return
-            try {
-                const msg = JSON.parse(t.slice(first + 1))
-                if (msg.type === "page") {
-                    backend.updatePageState(msg.page, msg.pages)
-                } else if (msg.type === "failed") {
-                    backend.reportArticleFailed(msg.requestId)
-                } else if (msg.type === "cmd") {
-                    backend.emitSpreadCommand(msg.cmd)
+                    onLoadingChanged: function(loadRequest) {
+                        if (root.activeExtractId === 0 || root.activeExtractId !== backend.pendingExtractRequestId)
+                            return
+                        if (loadRequest.status === WebEngineView.LoadSucceededStatus) {
+                            extractSettleTimer.restart()
+                        } else if (loadRequest.status === WebEngineView.LoadFailedStatus) {
+                            if (loadRequest.errorDomain === WebEngineView.InternalErrorDomain)
+                                return
+                            root.runExtractionNow()
+                        }
+                    }
                 }
-            } catch (e) {}
+
+                // Visible two-page book spread renderer.
+                WebEngineView {
+                    id: readerViewItem
+                    anchors.fill: parent
+                    visible: backend.mode === "article"
+                    backgroundColor: root.bookPalette.bg
+                    profile: readerProfileProto.instance()
+                    settings.javascriptEnabled: true
+                    settings.javascriptCanOpenWindows: false
+                    settings.pluginsEnabled: false
+                    settings.playbackRequiresUserGesture: true
+
+                    onLoadingChanged: function(loadRequest) {
+                        if (loadRequest.status === WebEngineView.LoadSucceededStatus)
+                            root.pushStyle()
+                    }
+
+                    onNavigationRequested: function(request) {
+                        if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
+                            request.reject()
+                            if (backend.isAllowedExternal(request.url))
+                                Qt.openUrlExternally(request.url)
+                            return
+                        }
+                        if (request.navigationType === WebEngineNavigationRequest.OtherNavigation
+                            || request.navigationType === WebEngineNavigationRequest.TypedNavigation) {
+                            request.accept()
+                            return
+                        }
+                        request.reject()
+                    }
+
+                    onTitleChanged: {
+                        const t = readerViewItem.title || ""
+                        if (!t.startsWith("twoup:"))
+                            return
+                        const first = t.indexOf(":", 6)
+                        if (first < 0)
+                            return
+                        try {
+                            const msg = JSON.parse(t.slice(first + 1))
+                            if (msg.type === "page") {
+                                backend.updatePageState(msg.page, msg.pages)
+                            } else if (msg.type === "failed") {
+                                backend.reportArticleFailed(msg.requestId)
+                            } else if (msg.type === "cmd") {
+                                backend.emitSpreadCommand(msg.cmd)
+                            }
+                        } catch (e) {}
+                    }
+                }
+            }
         }
     }
 
@@ -238,6 +268,7 @@ Item {
     }
 
     Component.onCompleted: {
+        profilesReady = true
         loadCurrentArticle()
         startExtraction()
     }
