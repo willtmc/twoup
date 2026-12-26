@@ -629,6 +629,84 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void styledSpreadHtmlBakesActiveThemeBeforeFirstPaint() {
+        QTemporaryDir dir;
+        auto requester = [](const QUrl &, const QString &, const QJsonObject &,
+                            const QString &, Backend::HttpCallback cb) {
+            Backend::HttpResponse res;
+            res.statusCode = 200;
+            res.json = QJsonObject{
+                {"results", QJsonArray{
+                    QJsonObject{{"id", "doc-1"}, {"location", "later"}, {"title", "Sample"},
+                                {"source_url", "https://example.com/sample"},
+                                {"html_content", "<p>Body text</p>"}}
+                }}
+            };
+            cb(res);
+        };
+
+        Backend backend(std::make_unique<twoup::MemorySecretStore>("tok"),
+                        dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
+        backend.openDoc("doc-1");
+        QCOMPARE(backend.mode(), QString("article"));
+
+        const QVariantMap style{
+            {"bg", "#eff1f5"},
+            {"fg", "#4c4f69"},
+            {"muted", "rgba(76, 79, 105, 0.65)"},
+            {"rule", "#ccd0da"},
+            {"link", "#1e66f5"},
+            {"isDark", false},
+            {"font", "sans"},
+            {"fontSize", 22},
+        };
+        const QString html = backend.styledSpreadHtml(style);
+        QVERIFY(html.contains("--bg: #eff1f5;"));
+        QVERIFY(html.contains("--muted: rgba(76, 79, 105, 0.65);"));
+        QVERIFY(html.contains("--fs: 22px;"));
+        QVERIFY(html.contains("window.TWOUP_STYLE = "));
+        QVERIFY(!html.contains("/*__TWOUP_STYLE__*/"));
+        QVERIFY(!html.contains("/*__TWOUP_INITIAL_STYLE__*/"));
+
+        // Invalid CSS values must be rejected so style injection is impossible.
+        const QString injected = backend.styledSpreadHtml(QVariantMap{
+            {"bg", "#eff1f5; } body { display: none"},
+            {"fg", "#111111"},
+        });
+        QVERIFY(!injected.contains("display: none"));
+        QVERIFY(injected.contains("--fg: #111111;"));
+    }
+
+    void windowExposureTracksHideAndRequestsRepaintOnReturn() {
+        QTemporaryDir dir;
+        Backend backend(std::make_unique<twoup::MemorySecretStore>("tok"),
+                        dir.filePath("prefs.ini"), nullptr, dir.filePath("cache"));
+
+        QQuickWindow win;
+        win.resize(800, 600);
+        backend.attachWindow(&win);
+        QVERIFY(backend.windowExposed());
+
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        QVERIFY(backend.windowExposed());
+
+        QSignalSpy exposedSpy(&backend, &Backend::windowExposedChanged);
+        QSignalSpy refreshSpy(&backend, &Backend::spreadRefreshRequested);
+
+        // Hiding the window (analogous to Wayland suspended/unexposed workspace)
+        // clears windowExposed, and showing it again restores windowExposed and
+        // requests a WebEngine repaint.
+        win.hide();
+        QTRY_VERIFY(!backend.windowExposed());
+        QVERIFY(exposedSpy.count() >= 1);
+
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        QTRY_VERIFY(backend.windowExposed());
+        QVERIFY(refreshSpy.count() >= 1);
+    }
 };
 
 QTEST_MAIN(TwoUpTests)
