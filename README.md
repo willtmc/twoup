@@ -23,7 +23,7 @@ twoup https://example.com/article
 Paste an access token from [readwise.io/access_token](https://readwise.io/access_token) on the start screen. TwoUp stores it in your desktop keyring and loads:
 
 - **Inbox**, **Later**, **Shortlist** — full paginated queues with Newest (`N`), Oldest (`O`), Alternate (`X`), and Random (`S`) quick picks.
-- **Feed** — unseen RSS and newsletter items from the last 30 days. Pressing `A` / **Mark as read** marks Feed items seen (`seen: true`, `reading_progress: 1`) without moving them into your Library Archive, and pressing `S` / **Save to Later** moves keepers into **Later**.
+- **Feed** — unseen RSS and newsletter items from the last 14 days (cached locally and updated incrementally via `updatedAfter`). Pressing `A` / **Mark as read** marks Feed items seen (`seen: true`, `reading_progress: 1`) without moving them into your Library Archive, and pressing `S` / **Save to Later** moves keepers into **Later**.
 
 ## Keyboard shortcuts
 

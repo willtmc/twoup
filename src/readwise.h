@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QPair>
@@ -14,7 +15,7 @@
 
 namespace twoup {
 
-constexpr int kFeedWindowDays = 30;
+constexpr int kFeedWindowDays = 14;
 
 enum class DocAction {
     Archive,
@@ -50,6 +51,8 @@ QJsonObject readwiseUpdateBody(DocAction action, const QString &docLocation, boo
 // first_opened_at timestamp are skipped.
 std::optional<QVariantMap> slimDoc(const QJsonObject &raw, bool unseenOnly = false);
 
+QList<QVariantMap> sortNewestFirst(QList<QVariantMap> items);
+
 // Escapes JSON for safe embedding inside an inline <script> tag.
 QString escapeJsonForScript(const QByteArray &json);
 
@@ -61,10 +64,12 @@ public:
     explicit QueuePages(const QString &location = QStringLiteral("later"),
                         const QDateTime &now = QDateTime::currentDateTimeUtc());
 
+    QString location() const { return m_location; }
     bool unseenOnly() const { return m_unseenOnly; }
     QString updatedAfter() const { return m_updatedAfter; }
     QString cursor() const { return m_cursor; }
     bool hasMore() const { return !m_cursor.isEmpty(); }
+    int pagesFetched() const { return m_pagesFetched; }
     QString waitMessage;
 
     Error append(const QJsonObject &page);
@@ -74,13 +79,49 @@ public:
     QList<QVariantMap> newestFirst() const;
 
 private:
+    QString m_location;
     bool m_unseenOnly = false;
     QString m_updatedAfter;
     QString m_cursor;
+    int m_pagesFetched = 0;
     QList<QVariantMap> m_items;
     QSet<QString> m_cursors;
     QSet<QString> m_ids;
 };
+
+struct DeltaChange {
+    QString id;
+    QString location;
+    bool seen = false;
+    std::optional<QVariantMap> slim;
+};
+
+// Collects incremental changes across all locations via `updatedAfter`.
+class DeltaPages {
+public:
+    enum class Error { None, Malformed, RepeatedCursor };
+
+    explicit DeltaPages(const QString &updatedAfter);
+
+    QString updatedAfter() const { return m_updatedAfter; }
+    QString cursor() const { return m_cursor; }
+    bool hasMore() const { return !m_cursor.isEmpty(); }
+    int pagesFetched() const { return m_pagesFetched; }
+    QString waitMessage;
+
+    Error append(const QJsonObject &page);
+    const QList<DeltaChange> &changes() const { return m_changes; }
+
+private:
+    QString m_updatedAfter;
+    QString m_cursor;
+    int m_pagesFetched = 0;
+    QList<DeltaChange> m_changes;
+    QSet<QString> m_cursors;
+};
+
+void applyDeltaChanges(QHash<QString, QList<QVariantMap>> &bootstrappedCaches,
+                       const QList<DeltaChange> &changes);
 
 // Session-scoped quick picker per queue location.
 class QueuePicker {
