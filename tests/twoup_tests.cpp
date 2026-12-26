@@ -182,14 +182,14 @@ private slots:
 
     void readwiseUrlsAndFeedSupport() {
         const QDateTime fixedNow = QDateTime::fromSecsSinceEpoch(1766707200, QTimeZone::utc());
-        QCOMPARE(twoup::readwiseFeedUpdatedAfter(fixedNow), QString("2025-11-26T00:00:00Z"));
+        QCOMPARE(twoup::readwiseFeedUpdatedAfter(fixedNow), QString("2025-12-12T00:00:00Z"));
 
-        const auto feedQuery = twoup::readwiseQueueQueryItems("feed", "c1", "2025-11-26T00:00:00Z");
+        const auto feedQuery = twoup::readwiseQueueQueryItems("feed", "c1", "2025-12-12T00:00:00Z");
         const auto feedUrl = twoup::readwiseEndpointUrl("/api/v3/list/", feedQuery);
         QVERIFY(feedUrl.has_value());
         QVERIFY(feedUrl->toString().contains("location=feed"));
-        QVERIFY(feedUrl->toString().contains("updatedAfter=2025-11-26T00%3A00%3A00Z")
-                || feedUrl->toString().contains("updatedAfter=2025-11-26T00:00:00Z"));
+        QVERIFY(feedUrl->toString().contains("updatedAfter=2025-12-12T00%3A00%3A00Z")
+                || feedUrl->toString().contains("updatedAfter=2025-12-12T00:00:00Z"));
         QVERIFY(feedUrl->toString().contains("pageCursor=c1"));
 
         QVERIFY(!twoup::readwiseEndpointUrl("/api/v3/../v2/auth/").has_value());
@@ -211,7 +211,7 @@ private slots:
 
         twoup::QueuePages feedPages("feed", fixedNow);
         QVERIFY(feedPages.unseenOnly());
-        QCOMPARE(feedPages.updatedAfter(), QString("2025-11-26T00:00:00Z"));
+        QCOMPARE(feedPages.updatedAfter(), QString("2025-12-12T00:00:00Z"));
         QCOMPARE(feedPages.append(QJsonObject{{"results", QJsonArray{seenRss}}, {"nextPageCursor", "p2"}}),
                  twoup::QueuePages::Error::None);
         QCOMPARE(feedPages.items().size(), 0);
@@ -281,14 +281,14 @@ private slots:
         };
 
         auto secrets = std::make_unique<twoup::MemorySecretStore>("test-token");
-        Backend backend(std::move(secrets), dir.filePath("prefs.ini"), requester);
+        Backend backend(std::move(secrets), dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
         backend.selectLocation("feed");
 
         QVERIFY(backend.connected());
         QCOMPARE(backend.queueLocation(), QString("feed"));
         QCOMPARE(backend.queueState(), QString("ready"));
         QCOMPARE(backend.queueItemCount(), 1);
-        QCOMPARE(backend.queueProgress(), QString("Unseen · last 30 days"));
+        QCOMPARE(backend.queueProgress(), QString("Unseen · last 14 days"));
         QVERIFY(calls.first().url.query().contains("updatedAfter="));
 
         // Open Feed item, mark as read -> PATCH seen=true, reading_progress=1 (no location=archive)
@@ -310,6 +310,116 @@ private slots:
         QCOMPARE(backend.mode(), QString("queue"));
         QCOMPARE(backend.queueNotice(), QString("Saved to Later."));
         QCOMPARE(calls.last().body.value("location").toString(), QString("later"));
+    }
+
+    void diskCacheAndIncrementalDeltaSyncAvoidRateLimits() {
+        QTemporaryDir dir;
+        int requestCount = 0;
+        QList<QUrl> seenUrls;
+        bool deltaMode = false;
+
+        auto requester = [&](const QUrl &url, const QString &, const QJsonObject &,
+                             const QString &, Backend::HttpCallback cb) {
+            ++requestCount;
+            seenUrls.append(url);
+            Backend::HttpResponse res;
+            res.statusCode = 200;
+            const QString query = url.query();
+            if (!deltaMode && query.contains("location=feed")) {
+                res.json = QJsonObject{
+                    {"results", QJsonArray{
+                        QJsonObject{{"id", "f1"}, {"category", "rss"}, {"title", "First Review"},
+                                    {"saved_at", "2026-12-25T09:00:00Z"}},
+                        QJsonObject{{"id", "f2"}, {"category", "rss"}, {"title", "Second Review"},
+                                    {"saved_at", "2026-12-25T10:00:00Z"}},
+                    }}
+                };
+            } else if (deltaMode && !query.contains("location=") && query.contains("updatedAfter=")) {
+                res.json = QJsonObject{
+                    {"results", QJsonArray{
+                        // f1 was marked seen on another device -> removed from feed
+                        QJsonObject{{"id", "f1"}, {"category", "rss"}, {"location", "feed"},
+                                    {"first_opened_at", "2026-12-25T12:00:00Z"}},
+                        // f3 arrived newly in feed -> added to feed
+                        QJsonObject{{"id", "f3"}, {"category", "rss"}, {"location", "feed"},
+                                    {"title", "Third Review"}, {"saved_at", "2026-12-25T12:30:00Z"}},
+                    }}
+                };
+            }
+            cb(res);
+        };
+
+        // First run bootstraps feed and writes queues.json to disk.
+        {
+            Backend b1(std::make_unique<twoup::MemorySecretStore>("tok"),
+                       dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
+            b1.selectLocation("feed");
+            QCOMPARE(b1.queueItemCount(), 2);
+            QCOMPARE(requestCount, 1);
+        }
+
+        // Second run loads immediately from disk with ZERO network requests.
+        {
+            Backend b2(std::make_unique<twoup::MemorySecretStore>("tok"),
+                       dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
+            b2.init();
+            QCOMPARE(b2.queueLocation(), QString("feed"));
+            QCOMPARE(b2.queueState(), QString("ready"));
+            QCOMPARE(b2.queueItemCount(), 2);
+            QCOMPARE(requestCount, 1);
+
+            // Pressing R runs a single incremental updatedAfter delta request (no location=).
+            deltaMode = true;
+            b2.refreshQueue();
+            QCOMPARE(requestCount, 2);
+            QVERIFY(!seenUrls.last().query().contains("location="));
+            QVERIFY(seenUrls.last().query().contains("updatedAfter="));
+            QCOMPARE(b2.queueItemCount(), 2);
+            const auto ids = QStringList{
+                b2.queueItems().at(0).toMap().value("id").toString(),
+                b2.queueItems().at(1).toMap().value("id").toString(),
+            };
+            QCOMPARE(ids, (QStringList{"f3", "f2"}));
+        }
+    }
+
+    void switchingTabsCancelsPreviousBootstrap() {
+        QTemporaryDir dir;
+        QList<Backend::HttpCallback> pendingLaterCallbacks;
+        int feedRequests = 0;
+
+        auto requester = [&](const QUrl &url, const QString &, const QJsonObject &,
+                             const QString &, Backend::HttpCallback cb) {
+            if (url.query().contains("location=later")) {
+                pendingLaterCallbacks.append(std::move(cb));
+            } else if (url.query().contains("location=feed")) {
+                ++feedRequests;
+                Backend::HttpResponse res;
+                res.statusCode = 200;
+                res.json = QJsonObject{{"results", QJsonArray{
+                    QJsonObject{{"id", "f1"}, {"category", "rss"}, {"title", "Feed Item"}}
+                }}};
+                cb(res);
+            }
+        };
+
+        Backend backend(std::make_unique<twoup::MemorySecretStore>("tok"),
+                        dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
+        backend.init(); // starts Later bootstrap (in flight)
+        QCOMPARE(pendingLaterCallbacks.size(), 1);
+
+        // User switches to Feed before Later finishes -> Later pass must be cancelled.
+        backend.selectLocation("feed");
+        QCOMPARE(feedRequests, 1);
+        QCOMPARE(backend.queueItemCount(), 1);
+
+        // Even if the stale Later response arrives later with a nextPageCursor, it must NOT paginate.
+        Backend::HttpResponse staleLater;
+        staleLater.statusCode = 200;
+        staleLater.json = QJsonObject{{"results", QJsonArray{}}, {"nextPageCursor", "page2"}};
+        pendingLaterCallbacks.first()(staleLater);
+        QCOMPARE(pendingLaterCallbacks.size(), 1);
+        QCOMPARE(backend.queueLocation(), QString("feed"));
     }
 
     void themeFallsBack() {
@@ -467,7 +577,7 @@ private slots:
             };
             cb(res);
         };
-        Backend backend(std::make_unique<twoup::MemorySecretStore>("tok"), dir.filePath("prefs.ini"), requester);
+        Backend backend(std::make_unique<twoup::MemorySecretStore>("tok"), dir.filePath("prefs.ini"), requester, dir.filePath("cache"));
         backend.selectLocation("feed");
 
         QQmlApplicationEngine engine;
@@ -493,7 +603,7 @@ private slots:
 
         auto *progress = item(window->contentItem(), "queueProgress");
         QVERIFY(progress);
-        QCOMPARE(progress->property("text").toString(), QString("Unseen · last 30 days"));
+        QCOMPARE(progress->property("text").toString(), QString("Unseen · last 14 days"));
 
         // Cycling theme via T updates the theme button label.
         auto *themeBtn = item(window->contentItem(), "themeButton");

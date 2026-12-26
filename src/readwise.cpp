@@ -222,7 +222,8 @@ QList<QPair<QString, QString>> readwiseQueueQueryItems(const QString &location,
                                                        const QString &cursor,
                                                        const QString &updatedAfter) {
     QList<QPair<QString, QString>> items;
-    items.append({QStringLiteral("location"), location});
+    if (!location.isEmpty())
+        items.append({QStringLiteral("location"), location});
     if (!updatedAfter.isEmpty())
         items.append({QStringLiteral("updatedAfter"), updatedAfter});
     if (!cursor.isEmpty())
@@ -293,6 +294,22 @@ std::optional<QVariantMap> slimDoc(const QJsonObject &raw, bool unseenOnly) {
     return out;
 }
 
+QList<QVariantMap> sortNewestFirst(QList<QVariantMap> items) {
+    std::sort(items.begin(), items.end(), [](const QVariantMap &lhs, const QVariantMap &rhs) {
+        const double negInf = -std::numeric_limits<double>::infinity();
+        const double a = lhs.contains(QStringLiteral("savedTime"))
+            ? lhs.value(QStringLiteral("savedTime")).toDouble()
+            : negInf;
+        const double b = rhs.contains(QStringLiteral("savedTime"))
+            ? rhs.value(QStringLiteral("savedTime")).toDouble()
+            : negInf;
+        if (a != b)
+            return a > b;
+        return lhs.value(QStringLiteral("id")).toString() > rhs.value(QStringLiteral("id")).toString();
+    });
+    return items;
+}
+
 QString escapeJsonForScript(const QByteArray &json) {
     QString text = QString::fromUtf8(json);
     text.replace(QLatin1String("</"), QLatin1String("<\\/"));
@@ -302,7 +319,8 @@ QString escapeJsonForScript(const QByteArray &json) {
 }
 
 QueuePages::QueuePages(const QString &location, const QDateTime &now)
-    : m_unseenOnly(location == QLatin1String("feed")),
+    : m_location(location),
+      m_unseenOnly(location == QLatin1String("feed")),
       m_updatedAfter(location == QLatin1String("feed") ? readwiseFeedUpdatedAfter(now) : QString()) {}
 
 QueuePages::Error QueuePages::append(const QJsonObject &page) {
@@ -323,6 +341,7 @@ QueuePages::Error QueuePages::append(const QJsonObject &page) {
         m_cursor.clear();
     }
 
+    ++m_pagesFetched;
     for (const QJsonValue &entry : resultsVal.toArray()) {
         if (!entry.isObject())
             continue;
@@ -348,20 +367,79 @@ void QueuePages::excludeArchived(const QString &id) {
 }
 
 QList<QVariantMap> QueuePages::newestFirst() const {
-    QList<QVariantMap> sorted = m_items;
-    std::sort(sorted.begin(), sorted.end(), [](const QVariantMap &lhs, const QVariantMap &rhs) {
-        const double negInf = -std::numeric_limits<double>::infinity();
-        const double a = lhs.contains(QStringLiteral("savedTime"))
-            ? lhs.value(QStringLiteral("savedTime")).toDouble()
-            : negInf;
-        const double b = rhs.contains(QStringLiteral("savedTime"))
-            ? rhs.value(QStringLiteral("savedTime")).toDouble()
-            : negInf;
-        if (a != b)
-            return a > b;
-        return lhs.value(QStringLiteral("id")).toString() > rhs.value(QStringLiteral("id")).toString();
-    });
-    return sorted;
+    return sortNewestFirst(m_items);
+}
+
+DeltaPages::DeltaPages(const QString &updatedAfter) : m_updatedAfter(updatedAfter) {}
+
+DeltaPages::Error DeltaPages::append(const QJsonObject &page) {
+    const QJsonValue resultsVal = page.value(QStringLiteral("results"));
+    if (!resultsVal.isArray())
+        return Error::Malformed;
+
+    const QJsonValue nextVal = page.value(QStringLiteral("nextPageCursor"));
+    if (!nextVal.isUndefined() && !nextVal.isNull()) {
+        if (!nextVal.isString() || nextVal.toString().isEmpty())
+            return Error::Malformed;
+        const QString next = nextVal.toString();
+        if (m_cursors.contains(next))
+            return Error::RepeatedCursor;
+        m_cursors.insert(next);
+        m_cursor = next;
+    } else {
+        m_cursor.clear();
+    }
+
+    ++m_pagesFetched;
+    for (const QJsonValue &entry : resultsVal.toArray()) {
+        if (!entry.isObject())
+            continue;
+        const QJsonObject raw = entry.toObject();
+        const QString id = raw.value(QStringLiteral("id")).toString();
+        if (id.isEmpty())
+            continue;
+        const QJsonValue parentId = raw.value(QStringLiteral("parent_id"));
+        if (!parentId.isUndefined() && !parentId.isNull())
+            continue;
+
+        DeltaChange change;
+        change.id = id;
+        change.location = raw.value(QStringLiteral("location")).toString();
+        change.seen = !raw.value(QStringLiteral("first_opened_at")).toString().isEmpty();
+        change.slim = slimDoc(raw, false);
+        m_changes.append(std::move(change));
+    }
+    return Error::None;
+}
+
+void applyDeltaChanges(QHash<QString, QList<QVariantMap>> &bootstrappedCaches,
+                       const QList<DeltaChange> &changes) {
+    if (changes.isEmpty())
+        return;
+
+    QSet<QString> touchedLocations;
+    for (const DeltaChange &change : changes) {
+        for (auto it = bootstrappedCaches.begin(); it != bootstrappedCaches.end(); ++it) {
+            auto &list = it.value();
+            const qsizetype before = list.size();
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [&](const QVariantMap &item) {
+                                          return item.value(QStringLiteral("id")).toString() == change.id;
+                                      }),
+                       list.end());
+            if (list.size() != before)
+                touchedLocations.insert(it.key());
+        }
+        if (change.slim && bootstrappedCaches.contains(change.location)) {
+            if (change.location != QLatin1String("feed") || !change.seen) {
+                bootstrappedCaches[change.location].append(*change.slim);
+                touchedLocations.insert(change.location);
+            }
+        }
+    }
+
+    for (const QString &loc : touchedLocations)
+        bootstrappedCaches[loc] = sortNewestFirst(bootstrappedCaches.value(loc));
 }
 
 QString QueuePicker::pick(QueuePick choice, const QList<QVariantMap> &newestFirst) {

@@ -9,6 +9,7 @@
   "Back to Queue": "Tilbage til køen",
   "Back to queue": "Tilbage til køen",
   "Cancel Loading": "Annuller indlæsning",
+  "Checking for updates…": "Søger efter opdateringer…",
   "Confirm disconnect?": "Bekræft afbrydelse?",
   "Connect": "Forbind",
   "Connect Readwise Reader from the queue, then try again.": "Forbind Readwise Reader fra køen, og prøv igen.",
@@ -51,7 +52,7 @@
   "Marked as seen.": "Markeret som set.",
   "Newest (N)": "Nyeste (N)",
   "Next spread": "Næste opslag",
-  "No unseen feed items from the last 30 days.": "Ingen usete feed-elementer fra de seneste 30 dage.",
+  "No unseen feed items from the last 14 days.": "Ingen usete feed-elementer fra de seneste 14 dage.",
   "Nothing here.": "Intet her.",
   "Oldest (O)": "Ældste (O)",
   "Omarchy": "Omarchy",
@@ -96,7 +97,7 @@
   "Theme: %1": "Tema: %1",
   "Toggle full screen": "Skift fuld skærm",
   "TwoUp couldn't display this article.": "TwoUp kunne ikke vise denne artikel.",
-  "Unseen · last 30 days": "Usete · seneste 30 dage",
+  "Unseen · last 14 days": "Usete · seneste 14 dage",
   "Untitled": "Uden titel",
   "↑ ↓ pick · Return read · R refresh · T theme · ? shortcuts · Q quit": "↑ ↓ vælg · Return læs · R opdater · T tema · ? genveje · Q afslut"
 }

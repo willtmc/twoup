@@ -9,6 +9,7 @@
   "Back to Queue": "Back to Queue",
   "Back to queue": "Back to queue",
   "Cancel Loading": "Cancel Loading",
+  "Checking for updates…": "Checking for updates…",
   "Confirm disconnect?": "Confirm disconnect?",
   "Connect": "Connect",
   "Connect Readwise Reader from the queue, then try again.": "Connect Readwise Reader from the queue, then try again.",
@@ -51,7 +52,7 @@
   "Marked as seen.": "Marked as seen.",
   "Newest (N)": "Newest (N)",
   "Next spread": "Next spread",
-  "No unseen feed items from the last 30 days.": "No unseen feed items from the last 30 days.",
+  "No unseen feed items from the last 14 days.": "No unseen feed items from the last 14 days.",
   "Nothing here.": "Nothing here.",
   "Oldest (O)": "Oldest (O)",
   "Omarchy": "Omarchy",
@@ -96,7 +97,7 @@
   "Theme: %1": "Theme: %1",
   "Toggle full screen": "Toggle full screen",
   "TwoUp couldn't display this article.": "TwoUp couldn't display this article.",
-  "Unseen · last 30 days": "Unseen · last 30 days",
+  "Unseen · last 14 days": "Unseen · last 14 days",
   "Untitled": "Untitled",
   "↑ ↓ pick · Return read · R refresh · T theme · ? shortcuts · Q quit": "↑ ↓ pick · Return read · R refresh · T theme · ? shortcuts · Q quit"
 }

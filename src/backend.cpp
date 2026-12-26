@@ -1,11 +1,14 @@
 #include "backend.h"
 
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <QTimer>
 
 #include <algorithm>
@@ -15,7 +18,8 @@ namespace {
 constexpr int kDefaultFontSize = 20;
 constexpr int kMinFontSize = 13;
 constexpr int kMaxFontSize = 34;
-constexpr qint64 kQueueCacheTtlSeconds = 120;
+constexpr qint64 kQueueCacheTtlSeconds = 900; // 15 minutes; R triggers fast delta sync
+constexpr int kMultiPagePaceMs = 250;
 
 QString hostLabel(const QUrl &url) {
     QString host = url.host();
@@ -34,13 +38,19 @@ bool isValidQueueLocation(const QString &loc) {
 Backend::Backend(std::unique_ptr<twoup::SecretStore> secretStore,
                  const QString &settingsPath,
                  HttpRequester requester,
+                 const QString &cacheDir,
                  QObject *parent)
     : QObject(parent),
       m_secretStore(secretStore ? std::move(secretStore) : twoup::createLibSecretStore()),
       m_settings(settingsPath.isEmpty()
                      ? std::make_unique<QSettings>(QStringLiteral("twoup"), QStringLiteral("twoup"))
                      : std::make_unique<QSettings>(settingsPath, QSettings::IniFormat)),
-      m_requester(std::move(requester)) {
+      m_requester(std::move(requester)),
+      m_cacheDir(cacheDir.isEmpty()
+                     ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
+                     : cacheDir) {
+    m_queueTimer.setSingleShot(true);
+
     const QString savedLoc = m_settings->value(QStringLiteral("queueLocation")).toString();
     if (isValidQueueLocation(savedLoc))
         m_queueLocation = savedLoc;
@@ -59,6 +69,9 @@ Backend::Backend(std::unique_ptr<twoup::SecretStore> secretStore,
 
     const int savedSize = m_settings->value(QStringLiteral("fontSize"), kDefaultFontSize).toInt();
     m_fontSize = std::clamp(savedSize, kMinFontSize, kMaxFontSize);
+
+    if (!m_secretStore->loadToken().trimmed().isEmpty())
+        loadDiskCache();
 }
 
 bool Backend::oldestNext() const {
@@ -76,6 +89,75 @@ QString Backend::readResource(const QString &path) {
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
+QString Backend::cacheFilePath() const {
+    return m_cacheDir.isEmpty() ? QString() : m_cacheDir + QStringLiteral("/queues.json");
+}
+
+void Backend::loadDiskCache() {
+    const QString path = cacheFilePath();
+    if (path.isEmpty())
+        return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject())
+        return;
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("version")).toInt() != 1)
+        return;
+    const QJsonObject queues = root.value(QStringLiteral("queues")).toObject();
+    for (auto it = queues.begin(); it != queues.end(); ++it) {
+        if (!isValidQueueLocation(it.key()) || !it.value().isObject())
+            continue;
+        const QJsonObject entry = it.value().toObject();
+        const QDateTime syncedAt = QDateTime::fromString(entry.value(QStringLiteral("syncedAt")).toString(), Qt::ISODate);
+        if (!syncedAt.isValid())
+            continue;
+        QList<QVariantMap> items;
+        for (const QJsonValue &v : entry.value(QStringLiteral("items")).toArray()) {
+            if (v.isObject())
+                items.append(v.toObject().toVariantMap());
+        }
+        m_queueCache.insert(it.key(), QueueCache{twoup::sortNewestFirst(std::move(items)), syncedAt.toUTC()});
+    }
+}
+
+void Backend::saveDiskCache() const {
+    const QString path = cacheFilePath();
+    if (path.isEmpty())
+        return;
+    QDir().mkpath(m_cacheDir);
+
+    QJsonObject queues;
+    for (auto it = m_queueCache.constBegin(); it != m_queueCache.constEnd(); ++it) {
+        QJsonArray arr;
+        for (const QVariantMap &item : it.value().items)
+            arr.append(QJsonObject::fromVariantMap(item));
+        QJsonObject entry;
+        entry.insert(QStringLiteral("syncedAt"), it.value().fetchedAt.toUTC().toString(Qt::ISODate));
+        entry.insert(QStringLiteral("items"), arr);
+        queues.insert(it.key(), entry);
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("queues"), queues);
+
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (file.open(QIODevice::WriteOnly)) {
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        file.commit();
+    }
+}
+
+void Backend::clearDiskCache() const {
+    const QString path = cacheFilePath();
+    if (!path.isEmpty())
+        QFile::remove(path);
+}
+
 void Backend::savePrefs() {
     m_settings->setValue(QStringLiteral("queueLocation"), m_queueLocation);
     m_settings->setValue(QStringLiteral("oldestFirst"), m_oldestFirst);
@@ -89,8 +171,20 @@ void Backend::init() {
     serveQueue(false);
 }
 
+void Backend::cancelActiveQueueWork() {
+    ++m_queueGeneration;
+    m_queueTimer.stop();
+    m_queueTimer.disconnect(this);
+    m_activeBootstrap.reset();
+    m_activeDelta.reset();
+    if (m_activeListReply) {
+        m_activeListReply->abort();
+        m_activeListReply = nullptr;
+    }
+}
+
 void Backend::performRequest(const QUrl &url, const QString &method, const QJsonObject &body,
-                             const QString &token, HttpCallback cb) {
+                             const QString &token, HttpCallback cb, bool isListRequest) {
     if (m_requester) {
         m_requester(url, method, body, token, std::move(cb));
         return;
@@ -109,8 +203,16 @@ void Backend::performRequest(const QUrl &url, const QString &method, const QJson
         reply = m_network.get(request);
     }
 
-    connect(reply, &QNetworkReply::finished, this, [reply, cb = std::move(cb)]() {
+    if (isListRequest)
+        m_activeListReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, isListRequest, cb = std::move(cb)]() {
+        if (isListRequest && m_activeListReply == reply)
+            m_activeListReply = nullptr;
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::OperationCanceledError)
+            return;
+
         HttpResponse out;
         out.statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 
@@ -182,20 +284,22 @@ void Backend::connectReadwise(const QString &rawToken) {
             emit queueChanged();
             return;
         }
+        cancelActiveQueueWork();
         m_connected = true;
         m_tokenError.clear();
         m_queueCache.clear();
-        m_queueLoads.clear();
+        clearDiskCache();
         m_queuePickers.clear();
         serveQueue(true);
     });
 }
 
 void Backend::disconnectReadwise() {
+    cancelActiveQueueWork();
     m_secretStore->clearToken();
     m_connected = false;
     m_queueCache.clear();
-    m_queueLoads.clear();
+    clearDiskCache();
     m_queuePickers.clear();
     m_visibleItems.clear();
     m_queueState = QStringLiteral("needsToken");
@@ -211,6 +315,9 @@ void Backend::selectLocation(const QString &location) {
     if (!isValidQueueLocation(location))
         return;
     if (m_queueLocation != location) {
+        // Stop any other tab's pagination so only the visible tab consumes
+        // Readwise's 20 req/min /api/v3/list/ budget.
+        cancelActiveQueueWork();
         m_queueLocation = location;
         m_queueNotice.clear();
         savePrefs();
@@ -231,13 +338,14 @@ void Backend::toggleSortOrder() {
 
 void Backend::serveQueue(bool force) {
     const QString location = m_queueLocation;
-    if (m_queueLoads.contains(location)) {
+    if (!force && ((m_activeBootstrap && m_activeBootstrap->location() == location) || m_activeDelta)) {
         syncVisibleQueue();
         return;
     }
 
     const QString key = m_secretStore->loadToken().trimmed();
     if (key.isEmpty()) {
+        cancelActiveQueueWork();
         m_connected = false;
         m_queueState = QStringLiteral("needsToken");
         m_queueComplete = false;
@@ -249,86 +357,180 @@ void Backend::serveQueue(bool force) {
     }
     m_connected = true;
 
-    if (!force) {
-        const auto it = m_queueCache.constFind(location);
-        if (it != m_queueCache.constEnd()
-            && it->fetchedAt.secsTo(QDateTime::currentDateTimeUtc()) < kQueueCacheTtlSeconds) {
+    const auto cachedIt = m_queueCache.constFind(location);
+    if (cachedIt != m_queueCache.constEnd()) {
+        const qint64 age = cachedIt->fetchedAt.secsTo(QDateTime::currentDateTimeUtc());
+        if (!force && age < kQueueCacheTtlSeconds) {
             syncVisibleQueue();
             return;
         }
-    }
-
-    auto load = std::make_shared<twoup::QueuePages>(location);
-    m_queueLoads.insert(location, load);
-    syncVisibleQueue();
-    fetchQueuePage(location, key, load);
-}
-
-void Backend::fetchQueuePage(const QString &location, const QString &token,
-                             const std::shared_ptr<twoup::QueuePages> &load) {
-    const auto queryItems = twoup::readwiseQueueQueryItems(location, load->cursor(), load->updatedAfter());
-    const auto url = twoup::readwiseEndpointUrl(QStringLiteral("/api/v3/list/"), queryItems);
-    if (!url) {
-        m_queueLoads.remove(location);
-        if (m_queueLocation == location)
-            syncVisibleQueue(tr("Invalid Readwise queue request."));
+        // Incremental delta sync: fetch only documents updated since last sync
+        // across all locations (typically 1 request instead of 15+ pages).
+        cancelActiveQueueWork();
+        const int gen = m_queueGeneration;
+        const QString since = cachedIt->fetchedAt.toUTC().addSecs(-5).toString(Qt::ISODate);
+        m_activeDelta = std::make_shared<twoup::DeltaPages>(since);
+        syncVisibleQueue();
+        fetchDeltaPage(key, m_activeDelta, gen);
         return;
     }
 
-    performRequest(*url, QStringLiteral("GET"), {}, token, [this, location, token, load](const HttpResponse &res) {
-        if (m_queueLoads.value(location) != load)
+    cancelActiveQueueWork();
+    const int gen = m_queueGeneration;
+    m_activeBootstrap = std::make_shared<twoup::QueuePages>(location);
+    syncVisibleQueue();
+    fetchBootstrapPage(location, key, m_activeBootstrap, gen);
+}
+
+void Backend::fetchBootstrapPage(const QString &location, const QString &token,
+                                 const std::shared_ptr<twoup::QueuePages> &load, int generation) {
+    const auto queryItems = twoup::readwiseQueueQueryItems(location, load->cursor(), load->updatedAfter());
+    const auto url = twoup::readwiseEndpointUrl(QStringLiteral("/api/v3/list/"), queryItems);
+    if (!url) {
+        if (m_queueGeneration == generation) {
+            m_activeBootstrap.reset();
+            syncVisibleQueue(tr("Invalid Readwise queue request."));
+        }
+        return;
+    }
+
+    performRequest(*url, QStringLiteral("GET"), {}, token,
+                   [this, location, token, load, generation](const HttpResponse &res) {
+        if (m_queueGeneration != generation || m_activeBootstrap != load)
             return;
 
         if (!res.error.isEmpty()) {
             if (res.retryAfterSeconds > 0) {
                 load->waitMessage = tr("Readwise is busy. Resuming in %1 seconds…").arg(res.retryAfterSeconds);
-                if (m_queueLocation == location)
-                    syncVisibleQueue();
-                QTimer::singleShot(res.retryAfterSeconds * 1000, this, [this, location, token, load]() {
-                    if (m_queueLoads.value(location) != load)
+                syncVisibleQueue();
+                m_queueTimer.disconnect(this);
+                connect(&m_queueTimer, &QTimer::timeout, this, [this, location, token, load, generation]() {
+                    if (m_queueGeneration != generation || m_activeBootstrap != load)
                         return;
-                    fetchQueuePage(location, token, load);
+                    fetchBootstrapPage(location, token, load, generation);
                 });
+                m_queueTimer.start(res.retryAfterSeconds * 1000);
                 return;
             }
-            m_queueLoads.remove(location);
-            if (m_queueLocation == location)
-                syncVisibleQueue(res.error);
+            m_activeBootstrap.reset();
+            syncVisibleQueue(res.error);
             return;
         }
 
         const auto err = load->append(res.json);
         if (err != twoup::QueuePages::Error::None) {
-            m_queueLoads.remove(location);
-            if (m_queueLocation == location)
-                syncVisibleQueue(tr("Readwise returned an incomplete list. Refresh to try again."));
+            m_activeBootstrap.reset();
+            syncVisibleQueue(tr("Readwise returned an incomplete list. Refresh to try again."));
             return;
         }
 
         if (load->hasMore()) {
             load->waitMessage.clear();
-            if (m_queueLocation == location)
-                syncVisibleQueue();
-            fetchQueuePage(location, token, load);
+            syncVisibleQueue();
+            if (!m_requester && load->pagesFetched() >= 3) {
+                m_queueTimer.disconnect(this);
+                connect(&m_queueTimer, &QTimer::timeout, this, [this, location, token, load, generation]() {
+                    if (m_queueGeneration != generation || m_activeBootstrap != load)
+                        return;
+                    fetchBootstrapPage(location, token, load, generation);
+                });
+                m_queueTimer.start(kMultiPagePaceMs);
+            } else {
+                fetchBootstrapPage(location, token, load, generation);
+            }
             return;
         }
 
         m_queueCache.insert(location, QueueCache{load->newestFirst(), QDateTime::currentDateTimeUtc()});
-        m_queueLoads.remove(location);
-        if (m_queueLocation == location)
+        m_activeBootstrap.reset();
+        saveDiskCache();
+        syncVisibleQueue();
+    }, true);
+}
+
+void Backend::fetchDeltaPage(const QString &token, const std::shared_ptr<twoup::DeltaPages> &delta,
+                             int generation) {
+    const auto queryItems = twoup::readwiseQueueQueryItems({}, delta->cursor(), delta->updatedAfter());
+    const auto url = twoup::readwiseEndpointUrl(QStringLiteral("/api/v3/list/"), queryItems);
+    if (!url) {
+        if (m_queueGeneration == generation) {
+            m_activeDelta.reset();
+            syncVisibleQueue(tr("Invalid Readwise queue request."));
+        }
+        return;
+    }
+
+    performRequest(*url, QStringLiteral("GET"), {}, token,
+                   [this, token, delta, generation](const HttpResponse &res) {
+        if (m_queueGeneration != generation || m_activeDelta != delta)
+            return;
+
+        if (!res.error.isEmpty()) {
+            if (res.retryAfterSeconds > 0) {
+                delta->waitMessage = tr("Readwise is busy. Resuming in %1 seconds…").arg(res.retryAfterSeconds);
+                syncVisibleQueue();
+                m_queueTimer.disconnect(this);
+                connect(&m_queueTimer, &QTimer::timeout, this, [this, token, delta, generation]() {
+                    if (m_queueGeneration != generation || m_activeDelta != delta)
+                        return;
+                    fetchDeltaPage(token, delta, generation);
+                });
+                m_queueTimer.start(res.retryAfterSeconds * 1000);
+                return;
+            }
+            m_activeDelta.reset();
+            syncVisibleQueue(res.error);
+            return;
+        }
+
+        const auto err = delta->append(res.json);
+        if (err != twoup::DeltaPages::Error::None) {
+            m_activeDelta.reset();
+            syncVisibleQueue(tr("Readwise returned an incomplete list. Refresh to try again."));
+            return;
+        }
+
+        if (delta->hasMore()) {
+            delta->waitMessage.clear();
             syncVisibleQueue();
-    });
+            if (!m_requester && delta->pagesFetched() >= 3) {
+                m_queueTimer.disconnect(this);
+                connect(&m_queueTimer, &QTimer::timeout, this, [this, token, delta, generation]() {
+                    if (m_queueGeneration != generation || m_activeDelta != delta)
+                        return;
+                    fetchDeltaPage(token, delta, generation);
+                });
+                m_queueTimer.start(kMultiPagePaceMs);
+            } else {
+                fetchDeltaPage(token, delta, generation);
+            }
+            return;
+        }
+
+        QHash<QString, QList<QVariantMap>> lists;
+        for (auto it = m_queueCache.constBegin(); it != m_queueCache.constEnd(); ++it)
+            lists.insert(it.key(), it.value().items);
+        twoup::applyDeltaChanges(lists, delta->changes());
+
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (auto it = lists.constBegin(); it != lists.constEnd(); ++it)
+            m_queueCache.insert(it.key(), QueueCache{it.value(), now});
+
+        m_activeDelta.reset();
+        saveDiskCache();
+        syncVisibleQueue();
+    }, true);
 }
 
 void Backend::syncVisibleQueue(const QString &error) {
     const QString location = m_queueLocation;
     const auto cachedIt = m_queueCache.constFind(location);
-    const auto load = m_queueLoads.value(location);
-
     const bool hasCache = cachedIt != m_queueCache.constEnd();
+    const bool bootstrappingHere = m_activeBootstrap && m_activeBootstrap->location() == location;
+
     const QList<QVariantMap> baseItems = hasCache
         ? cachedIt->items
-        : (load ? load->newestFirst() : QList<QVariantMap>{});
+        : (bootstrappingHere ? m_activeBootstrap->newestFirst() : QList<QVariantMap>{});
 
     QList<QVariantMap> ordered = baseItems;
     if (m_oldestFirst && !ordered.isEmpty()) {
@@ -355,12 +557,17 @@ void Backend::syncVisibleQueue(const QString &error) {
     if (!error.isEmpty()) {
         m_queueState = QStringLiteral("error");
         m_queueProgress.clear();
-    } else if (load) {
+    } else if (m_activeDelta) {
         m_queueState = QStringLiteral("loading");
-        if (!load->waitMessage.isEmpty()) {
-            m_queueProgress = load->waitMessage;
+        m_queueProgress = m_activeDelta->waitMessage.isEmpty()
+            ? tr("Checking for updates…")
+            : m_activeDelta->waitMessage;
+    } else if (bootstrappingHere) {
+        m_queueState = QStringLiteral("loading");
+        if (!m_activeBootstrap->waitMessage.isEmpty()) {
+            m_queueProgress = m_activeBootstrap->waitMessage;
         } else {
-            const int found = load->items().size();
+            const int found = m_activeBootstrap->items().size();
             if (location == QLatin1String("feed")) {
                 m_queueProgress = hasCache
                     ? tr("Refreshing · %Ln unseen feed items found…", "", found)
@@ -374,7 +581,7 @@ void Backend::syncVisibleQueue(const QString &error) {
     } else {
         m_queueState = QStringLiteral("ready");
         m_queueProgress = location == QLatin1String("feed")
-            ? tr("Unseen · last 30 days")
+            ? tr("Unseen · last 14 days")
             : QString();
     }
 
@@ -412,6 +619,25 @@ void Backend::openDoc(const QString &id) {
     if (key.isEmpty() || id.isEmpty())
         return;
 
+    // Prioritize opening the requested article over background queue paging,
+    // since both share Readwise's 20 req/min /api/v3/list/ bucket.
+    QUrl listedUrl;
+    const auto cachedIt = m_queueCache.constFind(m_queueLocation);
+    const QList<QVariantMap> pool = cachedIt != m_queueCache.constEnd()
+        ? cachedIt->items
+        : ((m_activeBootstrap && m_activeBootstrap->location() == m_queueLocation)
+               ? m_activeBootstrap->items()
+               : QList<QVariantMap>{});
+    for (const QVariantMap &item : pool) {
+        if (item.value(QStringLiteral("id")).toString() == id) {
+            if (const auto parsed = twoup::normalizeUrl(item.value(QStringLiteral("source_url")).toString()))
+                listedUrl = *parsed;
+            break;
+        }
+    }
+
+    cancelActiveQueueWork();
+
     const int reqToken = ++m_requestToken;
     m_pendingExtractUrl.clear();
     m_pendingExtractRequestId = 0;
@@ -424,19 +650,6 @@ void Backend::openDoc(const QString &id) {
     m_urlError.clear();
     m_lastFailedUrl.clear();
     emit urlErrorChanged();
-
-    QUrl listedUrl;
-    const auto cachedIt = m_queueCache.constFind(m_queueLocation);
-    const QList<QVariantMap> pool = cachedIt != m_queueCache.constEnd()
-        ? cachedIt->items
-        : (m_queueLoads.contains(m_queueLocation) ? m_queueLoads.value(m_queueLocation)->items() : QList<QVariantMap>{});
-    for (const QVariantMap &item : pool) {
-        if (item.value(QStringLiteral("id")).toString() == id) {
-            if (const auto parsed = twoup::normalizeUrl(item.value(QStringLiteral("source_url")).toString()))
-                listedUrl = *parsed;
-            break;
-        }
-    }
 
     m_mode = QStringLiteral("loading");
     m_loadingMessage = listedUrl.isValid()
@@ -516,6 +729,7 @@ void Backend::openUrl(const QString &rawUrl) {
         showQueueView({}, tr("That doesn't look like a web address."), rawUrl.trimmed());
         return;
     }
+    cancelActiveQueueWork();
     startWebExtraction(*parsed, {}, {});
 }
 
@@ -528,6 +742,7 @@ bool Backend::pasteUrl(const QString &text) {
     const auto parsed = twoup::normalizeUrl(trimmed);
     if (!parsed)
         return false;
+    cancelActiveQueueWork();
     startWebExtraction(*parsed, {}, {});
     return true;
 }
@@ -731,20 +946,31 @@ void Backend::updateCurrentDoc(twoup::DocAction action, bool markRead) {
             return;
         }
 
-        for (auto it = m_queueLoads.begin(); it != m_queueLoads.end(); ++it)
-            it.value()->excludeArchived(id);
+        if (m_activeBootstrap)
+            m_activeBootstrap->excludeArchived(id);
+
+        QVariantMap movedItem;
         for (auto it = m_queueCache.begin(); it != m_queueCache.end(); ++it) {
             auto &items = it.value().items;
+            for (const QVariantMap &item : items) {
+                if (item.value(QStringLiteral("id")).toString() == id) {
+                    movedItem = item;
+                    break;
+                }
+            }
             items.erase(std::remove_if(items.begin(), items.end(),
                                        [&](const QVariantMap &item) {
                                            return item.value(QStringLiteral("id")).toString() == id;
                                        }),
                         items.end());
         }
-        if (action == twoup::DocAction::SaveToLater) {
-            m_queueCache.remove(QStringLiteral("later"));
-            m_queueLoads.remove(QStringLiteral("later"));
+        if (action == twoup::DocAction::SaveToLater && m_queueCache.contains(QStringLiteral("later"))
+            && !movedItem.isEmpty()) {
+            auto &laterItems = m_queueCache[QStringLiteral("later")].items;
+            laterItems.append(movedItem);
+            laterItems = twoup::sortNewestFirst(std::move(laterItems));
         }
+        saveDiskCache();
 
         if (m_currentDocId == id) {
             QString notice;

@@ -583,7 +583,7 @@ ApplicationWindow {
                                 anchors.centerIn: parent
                                 visible: backend.queueState === "ready" && backend.queueItemCount === 0
                                 text: backend.queueLocation === "feed"
-                                    ? qsTr("No unseen feed items from the last 30 days.")
+                                    ? qsTr("No unseen feed items from the last 14 days.")
                                     : qsTr("Nothing here.")
                                 color: theme.colors.color8 || Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.7)
                             }

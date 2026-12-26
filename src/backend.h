@@ -4,10 +4,13 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QSettings>
 #include <QString>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 
@@ -83,6 +86,7 @@ public:
     explicit Backend(std::unique_ptr<twoup::SecretStore> secretStore = nullptr,
                      const QString &settingsPath = {},
                      HttpRequester requester = nullptr,
+                     const QString &cacheDir = {},
                      QObject *parent = nullptr);
 
     QString mode() const { return m_mode; }
@@ -185,9 +189,17 @@ private:
     };
 
     void serveQueue(bool force);
-    void fetchQueuePage(const QString &location, const QString &token,
-                        const std::shared_ptr<twoup::QueuePages> &load);
+    void cancelActiveQueueWork();
+    void fetchBootstrapPage(const QString &location, const QString &token,
+                            const std::shared_ptr<twoup::QueuePages> &load, int generation);
+    void fetchDeltaPage(const QString &token, const std::shared_ptr<twoup::DeltaPages> &delta,
+                        int generation);
     void syncVisibleQueue(const QString &error = {});
+    void loadDiskCache();
+    void saveDiskCache() const;
+    void clearDiskCache() const;
+    QString cacheFilePath() const;
+
     void showQueueView(const QString &notice = {}, const QString &urlError = {},
                        const QString &failedUrl = {});
     void startWebExtraction(const QUrl &url, const QString &docId, const QString &docLocation);
@@ -196,13 +208,14 @@ private:
                      const QString &content, const QString &docId, const QString &docLocation);
     void updateCurrentDoc(twoup::DocAction action, bool markRead);
     void performRequest(const QUrl &url, const QString &method, const QJsonObject &body,
-                        const QString &token, HttpCallback cb);
+                        const QString &token, HttpCallback cb, bool isListRequest = false);
     void savePrefs();
     static QString readResource(const QString &path);
 
     std::unique_ptr<twoup::SecretStore> m_secretStore;
     std::unique_ptr<QSettings> m_settings;
     HttpRequester m_requester;
+    QString m_cacheDir;
     QNetworkAccessManager m_network;
 
     QString m_mode = QStringLiteral("queue");
@@ -218,7 +231,11 @@ private:
     bool m_oldestFirst = false;
 
     QHash<QString, QueueCache> m_queueCache;
-    QHash<QString, std::shared_ptr<twoup::QueuePages>> m_queueLoads;
+    std::shared_ptr<twoup::QueuePages> m_activeBootstrap;
+    std::shared_ptr<twoup::DeltaPages> m_activeDelta;
+    int m_queueGeneration = 0;
+    QPointer<QNetworkReply> m_activeListReply;
+    QTimer m_queueTimer;
     QHash<QString, twoup::QueuePicker> m_queuePickers;
 
     QString m_loadingMessage;
