@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>TwoUp</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #fbf9f4; --fg: #1f1d1a; --muted: #6c665c; --rule: #e4dfd4; --link: #8a4512;
+  --fs: 20px; --font: "Iowan Old Style", "Liberation Serif", "DejaVu Serif", "Georgia", serif;
+}
+:root[data-dark="true"] { color-scheme: dark; }
+:root[data-font="sans"] { --font: system-ui, "Inter", "Cantarell", "DejaVu Sans", sans-serif; }
+
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); }
+body { font-family: var(--font); font-size: var(--fs); line-height: 1.55; -webkit-font-smoothing: antialiased; }
+body.idle #clip, body.idle #clip * { cursor: none !important; }
+
+/* Two-up pages: #book is a 2-column (or narrow 1-column) box one spread wide;
+   extra columns overflow horizontally and #clip shows one spread at a time. */
+#clip { position: absolute; overflow: clip; }
+#book {
+  height: 100%; column-count: 2; column-fill: auto; column-rule: 1px solid var(--rule);
+  text-align: justify; hyphens: auto; -webkit-hyphens: auto; overflow-wrap: break-word;
+}
+#book.ragged { text-align: start; hyphens: manual; -webkit-hyphens: manual; }
+#book img, #book video, #book svg, #book picture {
+  display: block; max-width: 100%; max-height: calc(var(--bookh) - 3em);
+  width: auto; height: auto; margin: 0.6em auto;
+}
+:root[data-dark="true"] #book img,
+:root[data-dark="true"] #book svg { background: rgba(251, 249, 244, 0.92); }
+:root[data-dark="true"] #book svg { padding: 4px; border-radius: 4px; box-sizing: border-box; }
+#book figure { margin: 0.9em 0; break-inside: avoid; }
+#book figcaption, #book .caption { font-size: 0.78em; line-height: 1.4; color: var(--muted); text-align: start; }
+#book h1, #book h2, #book h3, #book h4, #book h5 {
+  line-height: 1.25; text-align: start; hyphens: manual; break-after: avoid; margin: 1.2em 0 0.5em;
+}
+#book h1.title { font-size: 1.9em; line-height: 1.15; margin: 0 0 0.35em; }
+#book .meta { color: var(--muted); font-size: 0.85em; margin-bottom: 1.5em; text-align: start; }
+#book p { margin: 0 0 0.9em; }
+#book a { color: var(--link); text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--link) 45%, transparent); }
+#book a:has(img) { border-bottom: 0; }
+#book blockquote { margin: 1em 0; padding-inline-start: 1em; border-inline-start: 3px solid var(--rule); font-style: italic; }
+#book pre, #book code { font-family: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace; font-size: 0.8em; }
+#book code { overflow-wrap: anywhere; }
+#book pre { white-space: pre-wrap; text-align: start; overflow-x: auto; max-width: 100%; background: color-mix(in srgb, var(--fg) 5%, transparent); padding: 0.6em; }
+#book table { display: block; overflow-x: auto; max-width: 100%; font-size: 0.8em; border-collapse: collapse; }
+#book td, #book th { border: 1px solid var(--rule); padding: 0.2em 0.4em; }
+#book hr { border: 0; border-top: 1px solid var(--rule); margin: 1.5em 0; }
+#book .end { text-align: center; color: var(--muted); margin-top: 2em; }
+</style>
+</head>
+<body>
+<main id="clip"><article id="book"></article></main>
+<script>
+/*__TWOUP_ARTICLE__*/
+const A = window.TWOUP_ARTICLE || { requestId: 0, title: "", content: "" };
+const root = document.documentElement;
+const clipEl = document.getElementById("clip");
+const bookEl = document.getElementById("book");
+
+let page = 0, pages = 1, stride = 0, fontSize = 20, layoutRaf = 0, cmdSeq = 0;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u || ""; } };
+const normSpace = (s) => String(s || "").replace(/\s+/g, " ").trim();
+
+function emit(payload) {
+  document.title = "twoup:" + (++cmdSeq) + ":" + JSON.stringify(payload);
+}
+
+const STRIP_TAGS = "script,style,link,meta,base,noscript,iframe,object,embed,form,input,button,select,textarea,frame,frameset,applet,portal,template,foreignobject,animate,animatetransform,animatemotion,set,use,feimage,handler,listener";
+const CTRL_CHARS = /[\u0000-\u001f\u007f]+/g;
+const SAFE_HREF = /^(?:https?:|mailto:|#)/i;
+const SAFE_SRC = /^(?:https?:|data:image\/(?:png|jpe?g|gif|webp|avif);)/i;
+
+function normalizeUrlAttr(raw, allowlist, allowFragment) {
+  const cleaned = String(raw || "").replace(CTRL_CHARS, "").trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith("#")) return allowFragment ? cleaned : null;
+  if (allowlist.test(cleaned)) return cleaned;
+  if (!/^[^/?#]*:/.test(cleaned) && A.url) {
+    try {
+      const resolved = new URL(cleaned, A.url).href;
+      if (/^https?:/i.test(resolved)) return resolved;
+    } catch {}
+  }
+  return null;
+}
+
+function sanitizeSrcset(raw) {
+  const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  const kept = [];
+  for (const part of parts) {
+    const tokens = part.split(/\s+/);
+    const url = normalizeUrlAttr(tokens[0], /^https?:/i, false);
+    if (!url) return null;
+    kept.push(tokens.length > 1 ? `${url} ${tokens.slice(1).join(" ")}` : url);
+  }
+  return kept.join(", ");
+}
+
+function sanitize(html) {
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  t.content.querySelectorAll(STRIP_TAGS).forEach((n) => n.remove());
+  t.content.querySelectorAll("*").forEach((el) => {
+    const isForeign = el.namespaceURI !== "http://www.w3.org/1999/xhtml";
+    for (const a of [...el.attributes]) {
+      const name = a.name.toLowerCase();
+      if (
+        /^on/.test(name) || name === "id" || name === "style" || name === "srcdoc" ||
+        name === "formaction" || name === "action" || name === "ping" || name === "xlink:href"
+      ) {
+        el.removeAttribute(a.name);
+        continue;
+      }
+      if (isForeign && (name === "href" || name === "src")) {
+        el.removeAttribute(a.name);
+        continue;
+      }
+      if (name === "href") {
+        const safe = normalizeUrlAttr(a.value, SAFE_HREF, true);
+        if (safe) el.setAttribute("href", safe);
+        else el.removeAttribute(a.name);
+      } else if (name === "src" || name === "poster") {
+        const safe = normalizeUrlAttr(a.value, SAFE_SRC, false);
+        if (safe) el.setAttribute(name, safe);
+        else el.removeAttribute(a.name);
+      } else if (name === "srcset") {
+        const safe = sanitizeSrcset(a.value);
+        if (safe) el.setAttribute("srcset", safe);
+        else el.removeAttribute(a.name);
+      }
+    }
+  });
+  return t.content;
+}
+
+function scheduleLayout() {
+  if (layoutRaf) return;
+  layoutRaf = requestAnimationFrame(() => {
+    layoutRaf = 0;
+    layout();
+  });
+}
+
+function removeBrokenImg(img) {
+  const target = img.closest("picture") || img;
+  const fig = target.closest("figure");
+  target.remove();
+  if (fig && !fig.children.length && !fig.textContent.trim()) fig.remove();
+  scheduleLayout();
+}
+
+function layout() {
+  const endMarker = document.getElementById("twoup-end") || bookEl.lastElementChild;
+  if (!endMarker) return;
+  const frac = pages > 1 ? page / (pages - 1) : 0;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const gap = Math.max(40, Math.round(vw * 0.045));
+  const twoUpColW = Math.min(Math.floor((vw * 0.9 - gap) / 2), Math.round(fontSize * 31));
+  const singleCol = vw < 900 || twoUpColW < fontSize * 20;
+  const cols = singleCol ? 1 : 2;
+  const colW = singleCol
+    ? Math.max(240, Math.min(Math.floor(vw * 0.9), Math.round(fontSize * 34)))
+    : twoUpColW;
+  const W = singleCol ? colW : colW * 2 + gap;
+  const top = Math.max(32, Math.round(vh * 0.05));
+  const bottom = Math.max(24, Math.round(vh * 0.04));
+  const H = Math.max(160, vh - top - bottom);
+
+  Object.assign(clipEl.style, { width: W + "px", height: H + "px", top: top + "px", left: Math.floor((vw - W) / 2) + "px" });
+  bookEl.style.width = W + "px";
+  bookEl.style.columnCount = String(cols);
+  bookEl.style.columnGap = gap + "px";
+  bookEl.classList.toggle("ragged", colW < fontSize * 20);
+  root.style.setProperty("--bookh", H + "px");
+
+  stride = W + gap;
+  const colStride = colW + gap;
+  const isRTL = getComputedStyle(bookEl).direction === "rtl";
+  const bookRect = bookEl.getBoundingClientRect();
+  const endRect = endMarker.getBoundingClientRect();
+  const endOffset = isRTL ? (bookRect.right - endRect.right) : (endRect.left - bookRect.left);
+  const columns = Math.max(1, Math.floor(Math.max(0, endOffset) / colStride + 0.01) + 1);
+  pages = Math.max(1, Math.ceil(columns / cols));
+  page = Math.min(pages - 1, Math.max(0, Math.round(frac * (pages - 1))));
+  show();
+}
+
+function show() {
+  const dirSign = getComputedStyle(bookEl).direction === "rtl" ? 1 : -1;
+  bookEl.style.transform = `translateX(${dirSign * page * stride}px)`;
+  emit({ type: "page", page: page + 1, pages });
+}
+
+window.twoupGo = (delta) => {
+  const next = Math.min(pages - 1, Math.max(0, page + delta));
+  if (next !== page) { page = next; show(); }
+};
+
+window.twoupGoto = (target) => {
+  const next = target < 0 ? pages - 1 : Math.min(pages - 1, Math.max(0, target));
+  if (next !== page) { page = next; show(); }
+};
+
+window.twoupApplyStyle = (cfg) => {
+  if (!cfg) return;
+  if (cfg.bg) root.style.setProperty("--bg", cfg.bg);
+  if (cfg.fg) root.style.setProperty("--fg", cfg.fg);
+  if (cfg.muted) root.style.setProperty("--muted", cfg.muted);
+  if (cfg.rule) root.style.setProperty("--rule", cfg.rule);
+  if (cfg.link) root.style.setProperty("--link", cfg.link);
+  root.dataset.dark = cfg.isDark ? "true" : "false";
+  if (cfg.font) root.dataset.font = cfg.font;
+  if (typeof cfg.fontSize === "number" && cfg.fontSize > 0) {
+    fontSize = cfg.fontSize;
+    root.style.setProperty("--fs", fontSize + "px");
+  }
+  scheduleLayout();
+};
+
+function boot() {
+  if (A.lang) root.lang = A.lang;
+  bookEl.dir = A.dir || "auto";
+
+  const meta = [A.byline, A.site || host(A.url)].filter(Boolean).map(esc).join(" · ");
+  bookEl.innerHTML = `<h1 class="title">${esc(A.title)}</h1>${meta ? `<div class="meta">${meta}</div>` : ""}`;
+  const content = sanitize(A.content || "");
+  const firstHead = content.querySelector("h1, h2");
+  if (firstHead && normSpace(firstHead.textContent) === normSpace(A.title)) firstHead.remove();
+  if (!content.textContent.trim() && !content.querySelector("img, svg, video, math")) {
+    throw new Error("No readable article content");
+  }
+  bookEl.appendChild(content);
+  bookEl.insertAdjacentHTML("beforeend", '<p class="end" id="twoup-end" aria-hidden="true">❧</p>');
+
+  bookEl.querySelectorAll("img").forEach((img) => {
+    img.removeAttribute("loading");
+    if (img.complete) {
+      if (img.naturalWidth === 0) removeBrokenImg(img);
+    } else {
+      img.addEventListener("load", scheduleLayout, { once: true });
+      img.addEventListener("error", () => removeBrokenImg(img), { once: true });
+    }
+  });
+  bookEl.addEventListener("click", (e) => {
+    const link = e.target.closest("a[href^='#']");
+    if (link) e.preventDefault();
+  });
+
+  window.addEventListener("resize", scheduleLayout);
+  document.fonts?.ready.then(scheduleLayout);
+  window.addEventListener("load", scheduleLayout);
+
+  let hadSelectionOnMouseDown = false;
+  document.addEventListener("mousedown", () => {
+    hadSelectionOnMouseDown = Boolean(String(window.getSelection()).trim());
+  });
+  document.addEventListener("click", (e) => {
+    const wasSelected = hadSelectionOnMouseDown;
+    hadSelectionOnMouseDown = false;
+    if (wasSelected || String(window.getSelection()).trim()) return;
+    if (e.target.closest("a, button")) return;
+    window.twoupGo(e.clientX < window.innerWidth / 2 ? -1 : 1);
+  });
+
+  let acc = 0, locked = false, quietTimer;
+  window.addEventListener("wheel", (e) => {
+    if (e.ctrlKey) return;
+    const tbl = e.target.closest?.("#book table");
+    if (tbl && tbl.scrollWidth > tbl.clientWidth && Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => { locked = false; acc = 0; }, 180);
+    if (locked) return;
+    acc += Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(acc) > 40) { window.twoupGo(acc > 0 ? 1 : -1); locked = true; }
+  }, { passive: false });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && !e.altKey) {
+      if (e.key === "[") { e.preventDefault(); emit({ type: "cmd", cmd: "back" }); return; }
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); emit({ type: "cmd", cmd: "zoomIn" }); return; }
+      if (e.key === "-") { e.preventDefault(); emit({ type: "cmd", cmd: "zoomOut" }); return; }
+      if (e.key === "0") { e.preventDefault(); emit({ type: "cmd", cmd: "zoomReset" }); return; }
+      if (e.key.toLowerCase() === "q") { e.preventDefault(); emit({ type: "cmd", cmd: "quit" }); return; }
+      return;
+    }
+    if (e.metaKey || e.altKey) return;
+    switch (e.key) {
+      case "ArrowRight": case "ArrowDown": case "PageDown": case "j": case "l":
+        e.preventDefault(); window.twoupGo(1); break;
+      case "ArrowLeft": case "ArrowUp": case "PageUp": case "k": case "h":
+        e.preventDefault(); window.twoupGo(-1); break;
+      case " ":
+        e.preventDefault(); window.twoupGo(e.shiftKey ? -1 : 1); break;
+      case "Home": case "g":
+        e.preventDefault(); window.twoupGoto(0); break;
+      case "End": case "G":
+        e.preventDefault(); window.twoupGoto(-1); break;
+      case "=": case "+": e.preventDefault(); emit({ type: "cmd", cmd: "zoomIn" }); break;
+      case "-": case "_": e.preventDefault(); emit({ type: "cmd", cmd: "zoomOut" }); break;
+      case "0": e.preventDefault(); emit({ type: "cmd", cmd: "zoomReset" }); break;
+      case "t": case "T": e.preventDefault(); emit({ type: "cmd", cmd: "theme" }); break;
+      case "f": case "F": e.preventDefault(); emit({ type: "cmd", cmd: "font" }); break;
+      case "o": case "O": e.preventDefault(); emit({ type: "cmd", cmd: "original" }); break;
+      case "a": case "A":
+        if (!e.repeat) { e.preventDefault(); emit({ type: "cmd", cmd: "archive" }); }
+        break;
+      case "s": case "S":
+        if (!e.repeat) { e.preventDefault(); emit({ type: "cmd", cmd: "saveLater" }); }
+        break;
+      case "?": e.preventDefault(); emit({ type: "cmd", cmd: "help" }); break;
+      case "Escape": e.preventDefault(); emit({ type: "cmd", cmd: "back" }); break;
+      case "F11": e.preventDefault(); emit({ type: "cmd", cmd: "fullscreen" }); break;
+    }
+  });
+
+  let idleTimer = setTimeout(() => document.body.classList.add("idle"), 2500);
+  document.addEventListener("mousemove", () => {
+    document.body.classList.remove("idle");
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => document.body.classList.add("idle"), 2000);
+  });
+
+  layout();
+}
+
+try {
+  boot();
+} catch (error) {
+  emit({ type: "failed", requestId: A.requestId });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TwoUp
+Comment=Read web articles and Readwise Reader as a two-page book spread
+Comment[da]=Læs webartikler og Readwise Reader som et tosidet opslag
+Exec=twoup %u
+Icon=twoup
+Terminal=false
+Categories=Office;Literature;Network;
+StartupWMClass=twoup

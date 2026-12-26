@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="SpreadView.qml">SpreadView.qml</file>
+        <file alias="spread.html">spread.html</file>
+        <file alias="Readability.js">Readability.js</file>
+        <file alias="extract.js">extract.js</file>
+        <file alias="twoup.svg">../share/twoup.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>
