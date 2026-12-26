@@ -10,7 +10,9 @@
   --bg: #fbf9f4; --fg: #1f1d1a; --muted: #6c665c; --rule: #e4dfd4; --link: #8a4512;
   --fs: 20px; --font: "Iowan Old Style", "Liberation Serif", "DejaVu Serif", "Georgia", serif;
 }
+/*__TWOUP_STYLE__*/
 :root[data-dark="true"] { color-scheme: dark; }
+:root[data-font="serif"] { --font: "Iowan Old Style", "Liberation Serif", "DejaVu Serif", "Georgia", serif; }
 :root[data-font="sans"] { --font: system-ui, "Inter", "Cantarell", "DejaVu Sans", sans-serif; }
 
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); }
@@ -56,6 +58,7 @@ body.idle #clip, body.idle #clip * { cursor: none !important; }
 <main id="clip"><article id="book"></article></main>
 <script>
 /*__TWOUP_ARTICLE__*/
+/*__TWOUP_INITIAL_STYLE__*/
 const A = window.TWOUP_ARTICLE || { requestId: 0, title: "", content: "" };
 const root = document.documentElement;
 const clipEl = document.getElementById("clip");
@@ -208,23 +211,43 @@ window.twoupGoto = (target) => {
   if (next !== page) { page = next; show(); }
 };
 
-window.twoupApplyStyle = (cfg) => {
-  if (!cfg) return;
+function applyStyleVars(cfg) {
+  if (!cfg) return false;
+  let needsLayout = false;
   if (cfg.bg) root.style.setProperty("--bg", cfg.bg);
   if (cfg.fg) root.style.setProperty("--fg", cfg.fg);
   if (cfg.muted) root.style.setProperty("--muted", cfg.muted);
   if (cfg.rule) root.style.setProperty("--rule", cfg.rule);
   if (cfg.link) root.style.setProperty("--link", cfg.link);
   root.dataset.dark = cfg.isDark ? "true" : "false";
-  if (cfg.font) root.dataset.font = cfg.font;
-  if (typeof cfg.fontSize === "number" && cfg.fontSize > 0) {
+  if (cfg.font && root.dataset.font !== cfg.font) {
+    root.dataset.font = cfg.font;
+    needsLayout = true;
+  }
+  if (typeof cfg.fontSize === "number" && cfg.fontSize > 0 && fontSize !== cfg.fontSize) {
     fontSize = cfg.fontSize;
     root.style.setProperty("--fs", fontSize + "px");
+    needsLayout = true;
   }
-  scheduleLayout();
+  return needsLayout;
+}
+
+window.twoupApplyStyle = (cfg) => {
+  if (applyStyleVars(cfg)) scheduleLayout();
+};
+
+window.twoupRepaint = () => {
+  requestAnimationFrame(() => {
+    document.body.style.opacity = "0.999";
+    requestAnimationFrame(() => {
+      document.body.style.opacity = "";
+      show();
+    });
+  });
 };
 
 function boot() {
+  if (window.TWOUP_STYLE) applyStyleVars(window.TWOUP_STYLE);
   if (A.lang) root.lang = A.lang;
   bookEl.dir = A.dir || "auto";
 

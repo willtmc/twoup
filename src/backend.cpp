@@ -2,11 +2,14 @@
 
 #include <QDesktopServices>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QQuickWindow>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
@@ -31,6 +34,15 @@ QString hostLabel(const QUrl &url) {
 bool isValidQueueLocation(const QString &loc) {
     return loc == QLatin1String("new") || loc == QLatin1String("later")
         || loc == QLatin1String("shortlist") || loc == QLatin1String("feed");
+}
+
+QString sanitizeCssColor(const QString &raw) {
+    const QString s = raw.trimmed();
+    static const QRegularExpression hexRe(QStringLiteral("^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"));
+    static const QRegularExpression rgbRe(QStringLiteral("^rgba?\\(\\s*[0-9]{1,3}\\s*,\\s*[0-9]{1,3}\\s*,\\s*[0-9]{1,3}(?:\\s*,\\s*(?:0|1|0?\\.[0-9]+))?\\s*\\)$"));
+    if (hexRe.match(s).hasMatch() || rgbRe.match(s).hasMatch())
+        return s;
+    return {};
 }
 
 } // namespace
@@ -1049,4 +1061,138 @@ void Backend::emitSpreadCommand(const QString &cmd) {
 
 bool Backend::isAllowedExternal(const QUrl &url) const {
     return twoup::isAllowedExternalUrl(url);
+}
+
+QString Backend::styledSpreadHtml(const QVariantMap &style) const {
+    if (m_spreadHtmlDocument.isEmpty())
+        return {};
+
+    const QString bg = sanitizeCssColor(style.value(QStringLiteral("bg")).toString());
+    const QString fg = sanitizeCssColor(style.value(QStringLiteral("fg")).toString());
+    const QString muted = sanitizeCssColor(style.value(QStringLiteral("muted")).toString());
+    const QString rule = sanitizeCssColor(style.value(QStringLiteral("rule")).toString());
+    const QString link = sanitizeCssColor(style.value(QStringLiteral("link")).toString());
+    const bool isDark = style.value(QStringLiteral("isDark")).toBool();
+    const QString fontRaw = style.value(QStringLiteral("font"), m_readingFont).toString();
+    const QString font = fontRaw == QLatin1String("sans") ? QStringLiteral("sans") : QStringLiteral("serif");
+    const int fontSize = std::clamp(style.value(QStringLiteral("fontSize"), m_fontSize).toInt(),
+                                    kMinFontSize, kMaxFontSize);
+
+    QString css = QStringLiteral(":root { color-scheme: ")
+        + (isDark ? QStringLiteral("dark") : QStringLiteral("light")) + QLatin1Char(';');
+    if (!bg.isEmpty())
+        css += QStringLiteral(" --bg: ") + bg + QLatin1Char(';');
+    if (!fg.isEmpty())
+        css += QStringLiteral(" --fg: ") + fg + QLatin1Char(';');
+    if (!muted.isEmpty())
+        css += QStringLiteral(" --muted: ") + muted + QLatin1Char(';');
+    if (!rule.isEmpty())
+        css += QStringLiteral(" --rule: ") + rule + QLatin1Char(';');
+    if (!link.isEmpty())
+        css += QStringLiteral(" --link: ") + link + QLatin1Char(';');
+    css += QStringLiteral(" --fs: ") + QString::number(fontSize) + QStringLiteral("px;");
+    if (font == QLatin1String("sans"))
+        css += QStringLiteral(" --font: system-ui, \"Inter\", \"Cantarell\", \"DejaVu Sans\", sans-serif;");
+    css += QStringLiteral(" }");
+
+    QJsonObject styleObj;
+    if (!bg.isEmpty())
+        styleObj.insert(QStringLiteral("bg"), bg);
+    if (!fg.isEmpty())
+        styleObj.insert(QStringLiteral("fg"), fg);
+    if (!muted.isEmpty())
+        styleObj.insert(QStringLiteral("muted"), muted);
+    if (!rule.isEmpty())
+        styleObj.insert(QStringLiteral("rule"), rule);
+    if (!link.isEmpty())
+        styleObj.insert(QStringLiteral("link"), link);
+    styleObj.insert(QStringLiteral("isDark"), isDark);
+    styleObj.insert(QStringLiteral("font"), font);
+    styleObj.insert(QStringLiteral("fontSize"), fontSize);
+
+    const QString styleJson = twoup::escapeJsonForScript(QJsonDocument(styleObj).toJson(QJsonDocument::Compact));
+
+    QString out = m_spreadHtmlDocument;
+    out.replace(QStringLiteral("/*__TWOUP_STYLE__*/"), css);
+    out.replace(QStringLiteral("/*__TWOUP_INITIAL_STYLE__*/"),
+                QStringLiteral("window.TWOUP_STYLE = ") + styleJson + QLatin1Char(';'));
+    return out;
+}
+
+void Backend::attachWindow(QWindow *window) {
+    if (m_window == window)
+        return;
+    if (m_window) {
+        m_window->removeEventFilter(this);
+        disconnect(m_window, nullptr, this, nullptr);
+    }
+
+    m_window = window;
+    m_windowExposed = true;
+    m_wasEverExposed = window && window->isExposed();
+    m_sceneGraphStopped = false;
+    if (!window)
+        return;
+
+    window->installEventFilter(this);
+
+    auto markSceneGraphStopped = [this]() {
+        m_sceneGraphStopped = true;
+        if (!m_window || !m_wasEverExposed)
+            return;
+        if (!m_window->isExposed()) {
+            if (m_windowExposed) {
+                m_windowExposed = false;
+                emit windowExposedChanged();
+            }
+        } else if (m_mode == QLatin1String("article")) {
+            m_sceneGraphStopped = false;
+            emit spreadRefreshRequested(true);
+        }
+    };
+
+    if (auto *quickWindow = qobject_cast<QQuickWindow *>(window)) {
+        // Qt Quick emits these from the render thread when a Wayland window is
+        // hidden/suspended on an inactive workspace and WebEngine releases its
+        // composited texture. Queue back to the GUI thread so we trigger a fresh
+        // Chromium frame when the window returns.
+        connect(quickWindow, &QQuickWindow::sceneGraphAboutToStop, this, markSceneGraphStopped, Qt::QueuedConnection);
+        connect(quickWindow, &QQuickWindow::sceneGraphInvalidated, this, markSceneGraphStopped, Qt::QueuedConnection);
+    }
+
+    connect(window, &QWindow::activeChanged, this, [this]() {
+        if (!m_window || !m_window->isActive() || !m_window->isExposed())
+            return;
+        if (!m_windowExposed || m_sceneGraphStopped) {
+            const bool alreadyVisible = m_windowExposed;
+            m_sceneGraphStopped = false;
+            if (!m_windowExposed) {
+                m_windowExposed = true;
+                emit windowExposedChanged();
+            }
+            emit spreadRefreshRequested(alreadyVisible);
+        }
+    });
+}
+
+bool Backend::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_window && event->type() == QEvent::Expose) {
+        const bool nowExposed = m_window->isExposed();
+        if (nowExposed) {
+            const bool returning = !m_windowExposed || m_sceneGraphStopped;
+            const bool alreadyVisible = m_windowExposed;
+            m_wasEverExposed = true;
+            m_sceneGraphStopped = false;
+            if (!m_windowExposed) {
+                m_windowExposed = true;
+                emit windowExposedChanged();
+            }
+            if (returning)
+                emit spreadRefreshRequested(alreadyVisible);
+        } else if (m_wasEverExposed && m_windowExposed) {
+            m_windowExposed = false;
+            emit windowExposedChanged();
+        }
+    }
+    return QObject::eventFilter(watched, event);
 }

@@ -13,6 +13,8 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
+#include <QVariantMap>
+#include <QWindow>
 
 #include <functional>
 #include <memory>
@@ -68,6 +70,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString readingTheme READ readingTheme NOTIFY prefsChanged)
     Q_PROPERTY(QString readingFont READ readingFont NOTIFY prefsChanged)
     Q_PROPERTY(int fontSize READ fontSize NOTIFY prefsChanged)
+    Q_PROPERTY(bool windowExposed READ windowExposed NOTIFY windowExposedChanged)
 
     Q_PROPERTY(QString extractorScript READ extractorScript CONSTANT)
 
@@ -134,6 +137,7 @@ public:
     QString readingTheme() const { return m_readingTheme; }
     QString readingFont() const { return m_readingFont; }
     int fontSize() const { return m_fontSize; }
+    bool windowExposed() const { return m_windowExposed; }
 
     QString extractorScript() const;
 
@@ -167,6 +171,11 @@ public:
                                          const QString &content);
     Q_INVOKABLE void failWebExtraction(int requestId, const QString &message);
     Q_INVOKABLE bool isAllowedExternal(const QUrl &url) const;
+    Q_INVOKABLE QString styledSpreadHtml(const QVariantMap &style) const;
+    Q_INVOKABLE void attachWindow(QWindow *window);
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 signals:
     void modeChanged();
@@ -178,6 +187,8 @@ signals:
     void pageChanged();
     void actionChanged();
     void prefsChanged();
+    void windowExposedChanged();
+    void spreadRefreshRequested(bool needsVisibilityCycle);
     void spreadGoRequested(int delta);
     void spreadGotoRequested(int target);
     void spreadCommandRequested(const QString &cmd);
@@ -271,4 +282,9 @@ private:
     QString m_readingTheme = QStringLiteral("omarchy");
     QString m_readingFont = QStringLiteral("serif");
     int m_fontSize = 20;
+
+    QPointer<QWindow> m_window;
+    bool m_windowExposed = true;
+    bool m_wasEverExposed = false;
+    bool m_sceneGraphStopped = false;
 };

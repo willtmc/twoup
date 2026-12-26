@@ -35,6 +35,38 @@ Item {
 
     readonly property var extractView: viewsLoader.item ? viewsLoader.item.extractView : null
     readonly property var readerView: viewsLoader.item ? viewsLoader.item.readerView : null
+    property int loadedArticleRequestId: 0
+    property bool forceHideForReset: false
+
+    function cssColor(c) {
+        if (typeof c === "string")
+            return c
+        if (!c || typeof c.r !== "number")
+            return String(c || "")
+        const r = Math.round(c.r * 255)
+        const g = Math.round(c.g * 255)
+        const b = Math.round(c.b * 255)
+        if (c.a === undefined || c.a >= 0.999) {
+            return "#"
+                + r.toString(16).padStart(2, "0")
+                + g.toString(16).padStart(2, "0")
+                + b.toString(16).padStart(2, "0")
+        }
+        return "rgba(" + r + ", " + g + ", " + b + ", " + Number(c.a.toFixed(3)) + ")"
+    }
+
+    function currentStyleConfig() {
+        return {
+            bg: cssColor(root.bookPalette.bg),
+            fg: cssColor(root.bookPalette.fg),
+            muted: cssColor(root.bookPalette.muted),
+            rule: cssColor(root.bookPalette.rule),
+            link: cssColor(root.bookPalette.link),
+            isDark: Boolean(root.bookPalette.isDark),
+            font: backend.readingFont,
+            fontSize: backend.fontSize
+        }
+    }
 
     function go(delta) {
         if (!readerView)
@@ -51,23 +83,31 @@ Item {
     function pushStyle() {
         if (!readerView)
             return
-        const cfg = {
-            bg: String(root.bookPalette.bg),
-            fg: String(root.bookPalette.fg),
-            muted: String(root.bookPalette.muted),
-            rule: String(root.bookPalette.rule),
-            link: String(root.bookPalette.link),
-            isDark: Boolean(root.bookPalette.isDark),
-            font: backend.readingFont,
-            fontSize: backend.fontSize
+        readerView.runJavaScript("window.twoupApplyStyle && window.twoupApplyStyle(" + JSON.stringify(currentStyleConfig()) + ");")
+    }
+
+    function refreshView(needsVisibilityCycle) {
+        if (!readerView || backend.mode !== "article")
+            return
+        // If WebEngine stayed visible across a scene-graph stop, cycle
+        // visibility so RenderWidgetHostViewQt receives notifyHidden/Shown.
+        if (needsVisibilityCycle && readerView.visible) {
+            forceHideForReset = true
+            forceHideForReset = false
         }
-        readerView.runJavaScript("window.twoupApplyStyle && window.twoupApplyStyle(" + JSON.stringify(cfg) + ");")
+        readerView.update()
+        readerView.runJavaScript("window.twoupRepaint && window.twoupRepaint();")
+        if (Window.active && !Window.activeFocusItem)
+            readerView.forceActiveFocus()
     }
 
     function loadCurrentArticle() {
         if (!readerView || backend.mode !== "article" || !backend.spreadHtmlDocument)
             return
-        readerView.loadHtml(backend.spreadHtmlDocument, backend.articleBaseUrl)
+        if (loadedArticleRequestId === backend.articleRequestId)
+            return
+        loadedArticleRequestId = backend.articleRequestId
+        readerView.loadHtml(backend.styledSpreadHtml(currentStyleConfig()), backend.articleBaseUrl)
     }
 
     property int activeExtractId: 0
@@ -198,7 +238,7 @@ Item {
                 WebEngineView {
                     id: readerViewItem
                     anchors.fill: parent
-                    visible: backend.mode === "article"
+                    visible: backend.mode === "article" && backend.windowExposed && !root.forceHideForReset
                     backgroundColor: root.bookPalette.bg
                     profile: readerProfileProto.instance()
                     settings.javascriptEnabled: true
@@ -255,9 +295,12 @@ Item {
         function onModeChanged() {
             if (backend.mode === "article")
                 root.loadCurrentArticle()
+            else
+                root.loadedArticleRequestId = 0
         }
         function onPrefsChanged() { root.pushStyle() }
         function onExtractionChanged() { root.startExtraction() }
+        function onSpreadRefreshRequested(needsVisibilityCycle) { root.refreshView(needsVisibilityCycle) }
         function onSpreadGoRequested(delta) { root.go(delta) }
         function onSpreadGotoRequested(target) { root.gotoTarget(target) }
     }

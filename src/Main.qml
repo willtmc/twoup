@@ -18,6 +18,8 @@ ApplicationWindow {
     Material.background: theme.background
     Material.foreground: theme.foreground
 
+    Component.onCompleted: backend.attachWindow(win)
+
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool typing: urlField.activeFocus || tokenField.activeFocus || help.opened
     property bool disconnectArmed: false
